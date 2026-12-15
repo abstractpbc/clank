@@ -1,19 +1,24 @@
-"""The agent loop: one model turn per infer(), each arm's move a straight-line pose chunk then a hold."""
-
 import dataclasses
-import threading
-import time
+import math
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import cv2
 import numpy as np
 import numpy.typing as npt
+from scipy.spatial.transform import Rotation, Slerp
 
-from clank.ai.policy import PolicyNotReady
 from clank.ai.protocols.nerve.llm import LLM, Call, Turn
-from clank.ai.protocols.nerve.primitives import PRIMITIVES, ArmTarget, Move, Primitive, Refused, Scene
-from clank.types import JointState, PoseChunk
+from clank.ai.protocols.nerve.primitives import (
+    PRIMITIVES,
+    ArmTarget,
+    Move,
+    Primitive,
+    Refused,
+    Scene,
+)
+from clank.types import HORIZON, HZ, RTC, Hold, JointState, PoseChunk
 
 SYSTEM = (
     "You control robot arms by calling the primitives you are given. Each turn you are shown the cameras and where "
@@ -21,120 +26,117 @@ SYSTEM = (
     "each arm's own base frame, and gripper apertures run from 0 (closed) to 1 (open). Arms named in the same turn "
     "move together, and each arm takes one move a turn. Call done when the task is complete or cannot be done."
 )
-## Camera frames are sent no wider than this, as JPEGs of this quality.
 IMAGE_WIDTH = 640
 JPEG_QUALITY = 80
-## After a move's time is up, this long passes before the model is asked again, so the frames it sees are of arms
-## that have stopped.
 SETTLE_S = 0.25
+
+
+def _segment(first_tick: int, start: ArmTarget, end: ArmTarget, remaining: float) -> PoseChunk:
+    u = np.minimum(1.0, np.arange(1, HORIZON + 1) / max(remaining, 1.0))
+    poses = np.tile(start.T_base_tcp, (HORIZON, 1, 1))
+    poses[:, :3, 3] += u[:, None] * (end.T_base_tcp[:3, 3] - start.T_base_tcp[:3, 3])
+    if start is not end:
+        rotations = Rotation.from_matrix(np.stack([start.T_base_tcp[:3, :3], end.T_base_tcp[:3, :3]]))
+        poses[:, :3, :3] = Slerp([0, 1], rotations)(u).as_matrix()
+    return PoseChunk(first_tick, poses, (1 - u) * start.grip + u * end.grip)
 
 
 class NervePolicy:
     def __init__(self, config: Mapping[str, Any], llm: LLM, primitives: Sequence[Primitive] = PRIMITIVES) -> None:
-        """config holds think_s, how long arms hold for the next turn; llm is the model; primitives what it may call."""
         self._think_s = float(config["think_s"])
-        if not self._think_s > 0:
-            raise ValueError(f"think_s must be positive, got {self._think_s}")
+        if not np.isfinite(self._think_s) or self._think_s <= 0:
+            raise ValueError(f"think_s must be finite and positive, got {self._think_s}")
         self._llm = llm
         self._primitives = {primitive.tool.name: primitive for primitive in primitives}
-        self._lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nerve")
+        self._pending: Future[Turn] | None = None
         self._closed = False
         self.reset_episode()
 
-    def observe(
-        self,
-        frames: Mapping[str, npt.NDArray[np.uint8]],
-        states: Mapping[str, JointState],
-        poses: Mapping[str, npt.NDArray[np.float64]],
-        prompt: str,
-        t: float,
-    ) -> None:
-        with self._lock:
-            self._refuse_closed()
-            self._latest = (frames, states, poses, prompt, t)
+    def _ask(self, rtc: RTC) -> Future[Turn]:
+        latest = rtc.observations[-1]
+        self._turns.append(_observation(latest.frames, latest.states, latest.poses, rtc.prompt))
+        return self._pool.submit(
+            self._llm.reply, _latest_images_only(self._turns), [p.tool for p in self._primitives.values()]
+        )
 
-    def infer(self) -> dict[str, PoseChunk]:
-        with self._lock:
-            self._refuse_closed()
-            latest = self._latest
-        if latest is None:
-            raise RuntimeError("infer() was called before any observe()")
-        waiting = self._busy_until - time.monotonic()
-        if waiting > 0:
-            raise PolicyNotReady("the arms are still moving", waiting)
-        frames, states, poses, prompt, t_obs = latest
-        if self._targets is None:
-            # The episode starts here: every arm is told to be where it is.
-            self._targets = {side: ArmTarget(poses[side], states[side].grip) for side in sorted(poses)}
-            self._home = dict(self._targets)
-            self._turns = [Turn("system", SYSTEM)]
-        before = dict(self._targets)
-        moves: dict[str, Move] = {}
-        if not self._done:
-            self._turns.append(_observation(frames, states, poses, prompt))
-            answer = self._llm.reply(_latest_images_only(self._turns), [p.tool for p in self._primitives.values()])
-            self._turns.append(answer)
-            for call in answer.calls:
-                self._turns.append(Turn("tool", self._run(call, moves), call_id=call.id))
-        for side, move in moves.items():
-            self._targets[side] = move.target
-        # The moves start now, not at the observation: the arms stood still while the model thought.
-        start = time.monotonic()
-        longest = max((move.seconds for move in moves.values()), default=0.0)
-        self._busy_until = start + longest + (SETTLE_S if moves else 0.0)
-        hold_until = start + longest + SETTLE_S + self._think_s
+    def prepare(self, rtc: RTC) -> None:
+        self._refuse_closed()
+        try:
+            self._ask(rtc).result()
+        finally:
+            self.reset_episode()
+
+    def infer(self, rtc: RTC) -> dict[str, PoseChunk] | Hold:
+        self._refuse_closed()
+        origin = {side: ArmTarget(chunk.T_base_tcp[-1], float(chunk.grip[-1])) for side, chunk in rtc.committed.items()}
+        if not self._home:
+            self._home = origin
+        if not self._done and rtc.capture_tick >= self._busy_until and self._pending is None:
+            self._targets = origin
+            self._moves = {}
+            self._pending = self._ask(rtc)
+            self._asked = rtc.capture_tick
+        if self._pending is not None:
+            if self._pending.done():
+                answer = self._pending.result()
+                self._pending = None
+                self._turns.append(answer)
+                moves: dict[str, Move] = {}
+                for call in answer.calls:
+                    self._turns.append(Turn("tool", self._run(call, moves), call_id=call.id))
+                self._moves = moves
+                self._start = rtc.first_tick - 1
+                duration = max((move.seconds for move in moves.values()), default=0.0)
+                self._busy_until = self._start + math.ceil(HZ * (duration + SETTLE_S))
+            elif rtc.capture_tick - self._asked > self._think_s * HZ:
+                raise TimeoutError(f"no answer from the language model in {self._think_s:g} s")
+            else:
+                return Hold(rtc.first_tick)
         chunks = {}
-        for side, target in self._targets.items():
-            arrive = start + moves[side].seconds if side in moves else start
-            # Four rows. Where the arm was at the observation, which clank drops as already past. The target when
-            # the move's time is up. The target again a moment later: clank fades a new chunk in over a short
-            # window, and this row, past that window, pins the arm to the target even after a very short move.
-            # The target once more at the end of the hold.
-            rows = (before[side], target, target, target)
-            chunks[side] = PoseChunk(
-                t=np.array([t_obs, arrive, arrive + SETTLE_S, hold_until]),
-                T_base_tcp=np.stack([row.T_base_tcp for row in rows]),
-                grip=np.array([row.grip for row in rows]),
-            )
+        for side, start in origin.items():
+            move = self._moves.get(side)
+            target = move.target if move else start
+            remaining = self._start + move.seconds * HZ - (rtc.first_tick - 1) if move else 0.0
+            chunks[side] = _segment(rtc.first_tick, start, target, remaining)
         return chunks
 
     def _run(self, call: Call, moves: dict[str, Move]) -> str:
-        """Carries out one of the model's calls, adding its moves to `moves`; returns what to tell the model."""
         primitive = self._primitives.get(call.name)
         if primitive is None:
             return f"Refused: there is no primitive {call.name!r}; the primitives are {sorted(self._primitives)}."
         try:
-            outcome = primitive.run(Scene(targets=self._targets, home=self._home), call.arguments)
+            outcome = primitive.run(Scene(self._targets, self._home), call.arguments)
         except Refused as refusal:
             return f"Refused: {refusal}."
         twice = sorted(set(outcome.moves) & set(moves))
         if twice:
-            return f"Refused: the {twice[0]} arm already has a move this turn; call again next turn."
+            return f"Refused: the {twice} arms already have a move this turn; call again next turn."
         moves.update(outcome.moves)
         self._done = self._done or outcome.done
         return outcome.text
 
     def reset_episode(self) -> None:
-        with self._lock:
-            self._refuse_closed()
-            self._latest = None
-        self._targets: dict[str, ArmTarget] | None = None
+        self._refuse_closed()
+        if self._pending is not None:
+            self._pending.cancel()
+            self._pending = None
+        self._targets: dict[str, ArmTarget] = {}
         self._home: dict[str, ArmTarget] = {}
-        self._turns: list[Turn] = []
+        self._moves: dict[str, Move] = {}
+        self._turns = [Turn("system", SYSTEM)]
         self._done = False
-        self._busy_until = 0.0
+        self._start = self._busy_until = 0
 
     def _refuse_closed(self) -> None:
         if self._closed:
             raise RuntimeError("the Nerve policy is closed")
 
     def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
+        if not self._closed:
             self._closed = True
-            self._latest = None
-        self._llm.close()
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._llm.close()
 
 
 def _observation(
@@ -157,7 +159,8 @@ def _jpeg(image: npt.NDArray[np.uint8]) -> bytes:
     """One (H, W, 3) BGR frame as a JPEG no wider than `IMAGE_WIDTH`."""
     height, width = image.shape[:2]
     if width > IMAGE_WIDTH:
-        image = cv2.resize(image, (IMAGE_WIDTH, round(height * IMAGE_WIDTH / width)), interpolation=cv2.INTER_AREA)
+        resized = cv2.resize(image, (IMAGE_WIDTH, round(height * IMAGE_WIDTH / width)), interpolation=cv2.INTER_AREA)
+        image = np.asarray(resized, dtype=np.uint8)
     ok, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
     if not ok:
         raise RuntimeError("OpenCV could not encode the frame as JPEG")
@@ -167,4 +170,6 @@ def _jpeg(image: npt.NDArray[np.uint8]) -> bytes:
 def _latest_images_only(turns: Sequence[Turn]) -> list[Turn]:
     """The conversation with images kept on the newest observation only: older ones keep their words."""
     newest = max(i for i, turn in enumerate(turns) if turn.role == "user")
-    return [dataclasses.replace(turn, images=()) if turn.images and i != newest else turn for i, turn in enumerate(turns)]
+    return [
+        dataclasses.replace(turn, images=()) if turn.images and i != newest else turn for i, turn in enumerate(turns)
+    ]

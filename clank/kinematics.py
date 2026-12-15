@@ -62,14 +62,18 @@ class Kinematics:
         pin.framesForwardKinematics(self._model, data, np.asarray(q, dtype=np.float64))
         return data.oMf[self._tcp_id].homogeneous.copy()
 
-    def ik_step(self, q: npt.NDArray[np.float64], T_base_tcp: npt.NDArray[np.float64], dt: float) -> npt.NDArray[np.float64]:
-        """One IK step from `q` toward the tool pose within joint limits, with no speed cap."""
-        q = np.asarray(q, dtype=np.float64)
+    def require_limits(self, q: npt.NDArray[np.float64]) -> None:
+        if q.dtype.kind not in "fiu" or q.shape != (len(self._joints),) or not np.isfinite(q).all():
+            raise ValueError(f"expected {len(self._joints)} finite joint positions")
         low, high = self._model.lowerPositionLimit, self._model.upperPositionLimit
         outside = (q < low - self._tolerance) | (q > high + self._tolerance)
         if np.any(outside):
             where = {name: float(q[i]) for i, name in enumerate(self._joints) if outside[i]}
             raise ValueError(f"joints past their limits by more than {self._tolerance} rad: {where}")
+
+    def ik_step(self, q: npt.NDArray[np.float64], T_base_tcp: npt.NDArray[np.float64], dt: float) -> npt.NDArray[np.float64]:
+        q = np.asarray(q, dtype=np.float64)
+        self.require_limits(q)
         configuration = pink.Configuration(self._model, self._data, q)
         self._tcp_task.set_target(pin.SE3(T_base_tcp[:3, :3], T_base_tcp[:3, 3]))
         # safety_break is off because a joint inside the tolerance band is allowed; the limits still bound the step.

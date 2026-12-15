@@ -3,15 +3,19 @@
 import json
 import queue
 import threading
+import time
 from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 import av
 import numpy as np
 import numpy.typing as npt
 
-from clank.types import JointState
+from clank.control import Answer
+from clank.trajectory import DT, Row
+from clank.types import FRAME_OFFSETS, HORIZON, RTC, JointState, PoseChunk
 
 ## How far a joint must move, radians, or a gripper's aperture change, from where the arm last moved, to count as motion.
 MOVE_RAD = 0.01
@@ -141,3 +145,92 @@ class MotionRecorder:
                 container.close()
             for role, kept in times.items():
                 np.save(self._out / f"{role}_t.npy", np.array(kept))
+
+
+class RunLog:
+    def __init__(self, out: Path, sides: tuple[str, ...], prompt: str) -> None:
+        self.out = out
+        self.started = time.monotonic()
+        self.episode = 0
+        self.stats: dict[str, Any] = {
+            "prompt": prompt,
+            "policy_calls": 0,
+            "chunks": 0,
+            "latency_ms": [],
+            "resets": [],
+            "workspace_clamped_ticks": dict.fromkeys(sides, 0),
+            "speed_limited_ticks": dict.fromkeys(sides, 0),
+        }
+        self.data: dict[str, list] = {
+            name: []
+            for name in (
+                "t",
+                "episode",
+                "tick",
+                "chunk_episode",
+                "chunk_capture",
+                "chunk_arrived",
+                "chunk_ready",
+                "chunk_first_tick",
+                "chunk_holding",
+                "frame_ticks",
+                "prefix_rows",
+            )
+        }
+        for side in sides:
+            for name in (
+                "commanded",
+                "measured",
+                "chunk_t",
+                "chunk_poses",
+                "chunk_grip",
+                "prefix_poses",
+                "prefix_grip",
+            ):
+                self.data[f"{side}_{name}"] = []
+
+    def command(
+        self, tick: int, sent: Mapping[str, JointState], readings: Mapping[str, JointState], targets: Row | None = None
+    ) -> None:
+        self.data["t"].append(max(state.t for state in sent.values()) - self.started)
+        self.data["episode"].append(self.episode)
+        self.data["tick"].append(tick)
+        for side, commanded in sent.items():
+            reading = readings[side]
+            if targets is not None:
+                self.stats["workspace_clamped_ticks"][side] += int(targets[side].clamped)
+                self.stats["speed_limited_ticks"][side] += int(targets[side].slowed)
+            self.data[f"{side}_commanded"].append(np.append(commanded.q, commanded.grip))
+            self.data[f"{side}_measured"].append(np.append(reading.q, reading.grip))
+
+    def chunk(self, request: RTC, answer: Answer, epoch: float) -> None:
+        capture = request.observations[-1].t
+        self.stats["chunks"] += 1
+        self.stats["latency_ms"].append(round(1000 * (answer.arrived - capture), 1))
+        self.data["chunk_episode"].append(self.episode)
+        self.data["chunk_capture"].append(capture)
+        self.data["chunk_arrived"].append(answer.arrived)
+        self.data["chunk_ready"].append(answer.ready)
+        self.data["chunk_first_tick"].append(request.first_tick)
+        self.data["chunk_holding"].append(answer.holding)
+        padding = (-1,) * (len(FRAME_OFFSETS) - len(request.frame_ticks))
+        self.data["frame_ticks"].append(padding + request.frame_ticks)
+        self.data["prefix_rows"].append(request.prefix_rows)
+        for side, chunk in answer.chunks.items():
+            self.data[f"{side}_chunk_t"].append(epoch + DT * (request.first_tick + np.arange(HORIZON)))
+            poses = (
+                chunk.T_base_tcp.copy()
+                if isinstance(chunk, PoseChunk)
+                else np.stack([r[side].pose for r in answer.plan.rows])
+            )
+            self.data[f"{side}_chunk_poses"].append(poses)
+            self.data[f"{side}_chunk_grip"].append(chunk.grip.copy())
+            self.data[f"{side}_prefix_poses"].append(request.committed[side].T_base_tcp)
+            self.data[f"{side}_prefix_grip"].append(request.committed[side].grip)
+
+    def close(self, video: MotionRecorder) -> None:
+        try:
+            self.stats["video"] = video.close()
+        finally:
+            np.savez(self.out / "log.npz", started=self.started, allow_pickle=False, **self.data)
+            (self.out / "stats.json").write_text(json.dumps(self.stats, indent=2))
