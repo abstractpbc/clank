@@ -2,16 +2,15 @@
 
 from clank.ai import providers
 from clank.ai.model import Model, Provider
-from clank.ai.policy import Policy, PolicyNotReady
+from clank.ai.policy import EpisodeReset, Policy, PolicyNotReady
 from clank.registry import declared_names, load_declared, load_installed
 
-__all__ = ["Model", "Policy", "PolicyNotReady", "Provider", "create_policy", "find_model", "load_provider"]
+__all__ = ["EpisodeReset", "Model", "Policy", "PolicyNotReady", "Provider", "create_policy", "find_model", "load_provider"]
 
 PROVIDERS = "clank.providers"
 
 
 def create_policy(model_ref: str) -> Policy:
-    """Opens the model `"<provider id>/<model id>"` names and returns it, ready for observe() and infer()."""
     provider, model = find_model(model_ref)
     return provider.protocol(model.config)
 

@@ -4,8 +4,19 @@
 
 Clank is a minimal, extensible robot-use harness that you can make your own.
 
-Pose chunks in, joint commands out, for any robot with a URDF. A model, local or hosted, answers with a path for each
-arm; clank blends it, solves it into joints while working inside the workcell's safety envelope, and drives the arms.
+Pose chunks in, joint commands out, for any robot with a URDF. Clank runs real-time chunking (RTC) at 30 Hz.
+Each policy receives the next 1–12 scheduled tool poses and gripper targets and returns 18 new rows per arm.
+Clank applies workspace limits, inverse kinematics, joint speed limits and filtering before committing commands.
+
+`--rtc-lead` sets the number of committed ticks (default 12). A missed handoff starts a fresh episode from a
+measured hold. `--dry-run` uses simulated arms at rest and the workcell's cameras. Hosted inference still runs.
+
+Providers implement `prepare(rtc)`, `infer(rtc)`, `reset_episode()` and `close()`. The first request captures tick 0.
+Every 18 ticks, `infer` receives four new observations and the commands already queued. Return one chunk per arm
+starting at `rtc.first_tick`. The plan must be ready before the first servo sample after the committed ticks.
+
+`abstract/verne/v0.5` requires an RTC-capable `abstract-client` (0.6 or newer), left and right arms, and
+cameras named `overhead`, `wrist_l` and `wrist_r`. Like other policies, it uses the workcell's arms by default.
 
 Ask claude for help
 
