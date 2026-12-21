@@ -18,6 +18,11 @@ starting at `rtc.first_tick`. The plan must be ready before the first servo samp
 `abstract/verne/v0.5` requires an RTC-capable `abstract-client` (0.6 or newer), left and right arms, and
 cameras named `overhead`, `wrist_l` and `wrist_r`. Like other policies, it uses the workcell's arms by default.
 
+`--operator module:Class` lets a person take the arms over. While its `driving` is true the policy's episode ends and
+`target(tools)` returns each arm's tool pose and gripper aperture 30 times a second, under the same limits. A target an
+arm cannot follow holds that arm. When `driving` turns false a fresh episode starts from where the arms are, and
+`stats.json` lists the operator's episodes.
+
 Ask claude for help
 
 Apache-2.0. See [LICENSE](LICENSE).

@@ -158,6 +158,7 @@ class RunLog:
             "chunks": 0,
             "latency_ms": [],
             "resets": [],
+            "operator_episodes": [],
             "workspace_clamped_ticks": dict.fromkeys(sides, 0),
             "speed_limited_ticks": dict.fromkeys(sides, 0),
         }

@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import pkgutil
 import signal
 import threading
 import time
@@ -13,8 +14,9 @@ from clank.ai import EpisodeReset, Policy, PolicyNotReady, create_policy, find_m
 from clank.control import CONTROL_HZ, Answer, Controller, predict, sleep_until, substeps
 from clank.kinematics import Kinematics
 from clank.metal import Camera, Robot, Workcell, load_workcell
+from clank.operator import Operator
 from clank.recorder import MotionRecorder, RunLog
-from clank.trajectory import DT, CommandQueue
+from clank.trajectory import DT, CommandQueue, follow
 from clank.types import FRAME_OFFSETS, HORIZON, MAX_LEAD, RTC, JointState, Observation
 
 PARK_S = 4.0
@@ -52,6 +54,7 @@ def main() -> None:
         help="number of future commands to commit at each capture (default 12)",
     )
     parser.add_argument("--dry-run", action="store_true", help="use simulated arms at rest with the workcell cameras")
+    parser.add_argument("--operator", type=pkgutil.resolve_name, help="who may take the arms over, as module:Class")
     parser.add_argument("--out", required=True, type=Path, help="a new directory for the run's log")
     args = parser.parse_args()
     if not all(np.isfinite(v) and v > 0 for v in (args.seconds, args.max_wait_s)):
@@ -83,6 +86,9 @@ def main() -> None:
                 )
                 passive.callback(arms[side].close)
             warm_up(workcell, policy, cameras, arms, kinematics, args.prompt, args.max_wait_s, args.rtc_lead)
+        operator = args.operator() if args.operator else None
+        if operator is not None:
+            stack.callback(operator.close)
         robots = {}
         for side, arm in workcell.arms.items():
             robots[side] = SimulatedArm(arm.rest_q, workcell.rest_grip) if args.dry_run else arm.open()
@@ -98,6 +104,7 @@ def main() -> None:
             args.max_wait_s,
             args.out,
             args.rtc_lead,
+            operator,
         )
 
 
@@ -146,9 +153,11 @@ def drive(
     max_wait_s: float,
     out: Path,
     lead: int = MAX_LEAD,
+    operator: Operator | None = None,
 ) -> None:
     envelopes = {side: arm.safety for side, arm in workcell.arms.items()}
     controller = Controller(robots, kinematics, envelopes)
+    steering = {side: arm.kinematics() for side, arm in workcell.arms.items()} if operator is not None else {}
     log = RunLog(out, tuple(robots), prompt)
     recorder = MotionRecorder(out / "video", tuple(cameras), log.started)
     stop = threading.Event()
@@ -161,6 +170,8 @@ def drive(
             captured = time.monotonic()
             latest = captured, frames
             recorder.offer(frames, captured)
+            if operator is not None:
+                operator.observe(frames)
 
     capture = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clank-camera")
     planner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clank-policy")
@@ -190,6 +201,8 @@ def drive(
         pending: Future[Answer] | None = None
         request: RTC | None = None
         while ends is None or time.monotonic() < ends:
+            if operator is not None and operator.driving:
+                raise EpisodeReset("the operator took over")
             tick = queue.tick
             phase = tick % HORIZON
             if phase == 0 or phase in FRAME_OFFSETS:
@@ -233,8 +246,35 @@ def drive(
                 log.command(tick + 1 if i == count else -1, controller.sent, readings, target if i == count else None)
             queue.advance()
 
+    def takeover(operator: Operator) -> None:
+        nonlocal ends, waiting, last_frame
+        row = CommandQueue(controller.sent, steering, envelopes).current
+        epoch, tick = time.monotonic(), 0
+        log.stats["operator_episodes"].append(log.episode)
+        try:
+            while operator.driving:
+                tools = {side: (command.pose, command.grip) for side, command in row.items()}
+                target = follow(row, operator.target(tools), steering, envelopes)
+                count = substeps(tick + 1)
+                for i in range(1, count + 1):
+                    due = epoch + (tick + i / count) * DT
+                    sleep_until(due)
+                    readings = sample()
+                    controller.send(row, target, i / count, due)
+                    log.command(tick + 1 if i == count else -1, controller.sent, readings, target if i == count else None)
+                row, tick = target, tick + 1
+        finally:
+            waiting = last_frame = time.monotonic()
+            log.episode += 1
+            if ends is not None:
+                ends += waiting - epoch
+
     try:
         while ends is None or time.monotonic() < ends:
+            if operator is not None and operator.driving:
+                with contextlib.suppress(EpisodeReset):
+                    takeover(operator)
+                continue
             now = time.monotonic()
             if waiting is not None and now - waiting > (max_wait_s if ends is None else PLAN_GAP_S):
                 raise TimeoutError("no usable RTC handoff while holding position")

@@ -71,10 +71,13 @@ class Kinematics:
             where = {name: float(q[i]) for i, name in enumerate(self._joints) if outside[i]}
             raise ValueError(f"joints past their limits by more than {self._tolerance} rad: {where}")
 
-    def ik_step(self, q: npt.NDArray[np.float64], T_base_tcp: npt.NDArray[np.float64], dt: float) -> npt.NDArray[np.float64]:
+    def ik_step(
+        self, q: npt.NDArray[np.float64], T_base_tcp: npt.NDArray[np.float64], dt: float, turn_cost: float = 1.0
+    ) -> npt.NDArray[np.float64]:
         q = np.asarray(q, dtype=np.float64)
         self.require_limits(q)
         configuration = pink.Configuration(self._model, self._data, q)
+        self._tcp_task.set_orientation_cost(turn_cost)
         self._tcp_task.set_target(pin.SE3(T_base_tcp[:3, :3], T_base_tcp[:3, 3]))
         # safety_break is off because a joint inside the tolerance band is allowed; the limits still bound the step.
         velocity = pink.solve_ik(
