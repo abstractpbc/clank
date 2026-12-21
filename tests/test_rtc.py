@@ -17,7 +17,7 @@ from clank.control import CONTROL_HZ, Controller, predict, substeps
 from clank.kinematics import Kinematics
 from clank.metal import Box, Envelope
 from clank.run import SimulatedArm, drive, main
-from clank.trajectory import DT, CommandQueue, plan
+from clank.trajectory import DT, CommandQueue, follow, plan
 from clank.types import (
     HORIZON,
     HZ,
@@ -40,7 +40,7 @@ class Slide:
         pose[0, 3] = q[0]
         return pose
 
-    def ik_step(self, q, target, dt):
+    def ik_step(self, q, target, dt, turn_cost=1.0):
         return target[:1, 3].copy()
 
 
@@ -62,6 +62,16 @@ def reply(first, grip=0.0):
         poses[:, 0, 3] = x
         chunks[side] = PoseChunk(first, poses, np.full(HORIZON, grip))
     return chunks
+
+
+class Clock:
+    now = 100.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
 
 
 class ScheduleTests(unittest.TestCase):
@@ -235,15 +245,6 @@ class ScheduleTests(unittest.TestCase):
             ask.assert_called_once()
 
     def test_missed_handoff_discards_old_work_and_starts_from_a_hold(self):
-        class Clock:
-            now = 100.0
-
-            def monotonic(self):
-                return self.now
-
-            def sleep(self, seconds):
-                self.now += seconds
-
         class Stream:
             def __init__(self):
                 self.requests = []
@@ -300,6 +301,81 @@ class ScheduleTests(unittest.TestCase):
                         )
                         np.testing.assert_array_equal(commands[use, 0], log[f"{side}_prefix_poses"][i, :, 0, 3])
                         np.testing.assert_array_equal(commands[use, 1], log[f"{side}_prefix_grip"][i])
+
+    def test_an_operator_target_out_of_reach_slows_and_stops_the_arm_without_ending_the_run(self):
+        envelopes = {"left": Envelope((0.3,), None)}
+        arms = {"left": KINEMATICS["left"]}
+        far = np.eye(4)
+        far[0, 3] = 5.0
+        row = CommandQueue({"left": STATES["left"]}, arms, envelopes).current
+        with self.assertRaisesRegex(RuntimeError, "exceeds"):
+            chunk = PoseChunk(1, np.tile(far, (HORIZON, 1, 1)), np.ones(HORIZON))
+            plan(1, row, {"left": chunk}, arms, envelopes)
+        for _ in range(200):
+            before, row = row, follow(row, {"left": (far, 0.5)}, arms, envelopes)
+            self.assertLessEqual(row["left"].q[0] - before["left"].q[0], 0.3 * DT)
+        self.assertGreater(row["left"].q[0], 0.98)
+        self.assertIs(follow(row, {"left": (far, 0.5)}, arms, envelopes)["left"], row["left"])
+        back = follow(row, {"left": (np.eye(4), 0.5)}, arms, envelopes)
+        self.assertIsNot(back["left"], row["left"])
+
+    def test_an_operator_takes_over_from_a_stuck_policy_and_hands_back(self):
+        clock = Clock()
+        requests = []
+
+        class Stuck(Future):
+            def done(self):
+                return not person.driving
+
+        class Person:
+            @property
+            def driving(self):
+                return 101.0 <= clock.now < 103.0
+
+            def target(self, tools):
+                target = {side: (pose.copy(), 0.25) for side, (pose, _) in tools.items()}
+                target["left"][0][0, 3] = 0.05
+                return target
+
+        def submit(fn, *args):
+            future = Stuck() if person.driving else Future()
+            future.set_result(fn(*args))
+            return future
+
+        def infer(request):
+            requests.append(clock.now)
+            return reply(request.first_tick)
+
+        person, policy = Person(), Mock(infer=infer)
+        solvers = {s: Mock(wraps=Slide()) for s in SIDES}
+        workcell = SimpleNamespace(
+            arms={s: SimpleNamespace(safety=LIMITS[s], kinematics=lambda s=s: solvers[s]) for s in SIDES}
+        )
+        robots = {s: SimulatedArm((0.0,), 1.0) for s in SIDES}
+        with (
+            TemporaryDirectory() as folder,
+            patch("clank.run.time", clock),
+            patch("clank.control.time", clock),
+            patch("clank.recorder.time", clock),
+            patch("clank.run.ThreadPoolExecutor") as executor,
+            patch("clank.run.park"),
+        ):
+            executor.return_value.submit.side_effect = submit
+            drive(workcell, policy, robots, KINEMATICS, {}, "move", 2.0, 4.0, Path(folder), operator=person)
+            stats = json.loads((Path(folder) / "stats.json").read_text())
+            with np.load(Path(folder) / "log.npz") as log:
+                mine = np.isin(log["episode"], stats["operator_episodes"])
+                times = 100.0 + log["t"]
+                self.assertEqual(stats["resets"][0][1], "the operator took over")
+                self.assertAlmostEqual(times[mine][0], 101.0, delta=2 * DT)
+                self.assertAlmostEqual(times[mine][-1], 103.0, delta=2 * DT)
+                left = log["left_commanded"]
+                self.assertLess(np.abs(np.diff(left[:, 0])).max(), 0.3 * DT)
+                np.testing.assert_allclose(left[mine][-1], (0.05, 0.25), atol=1e-3)
+                self.assertGreater(times[-1], 104.0)
+        self.assertFalse([t for t in requests if 101.0 + DT < t < 103.0])
+        self.assertTrue([t for t in requests if t >= 103.0])
+        solvers["left"].ik_step.assert_called()
 
     def test_abstract_maps_camera_colors_and_committed_targets_in_wire_order(self):
         client = Mock()

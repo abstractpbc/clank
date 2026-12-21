@@ -1,3 +1,4 @@
+import contextlib
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ import numpy.typing as npt
 
 from clank.kinematics import Kinematics
 from clank.metal.safety import Envelope
+from clank.operator import Target
 from clank.poses import rigid
 from clank.types import (
     FRAME_OFFSETS,
@@ -27,6 +29,7 @@ COMMAND_FILTER_HZ = 5.0
 FILTER_SHARE = 1.0 - np.exp(-2.0 * np.pi * COMMAND_FILTER_HZ * DT)
 PLAN_LEAD_LIMIT_RAD = 1.0
 WORKSPACE_SLACK_M = 0.01
+STEERED_TURN_COST = 0.1
 
 
 @dataclass(frozen=True)
@@ -80,6 +83,7 @@ def _command(
     index: int,
     arm: Kinematics,
     safety: Envelope,
+    steered: bool = False,
 ) -> Command:
     grip = float(chunk.grip[index])
     clamped = slowed = False
@@ -92,8 +96,9 @@ def _command(
         target, clamped = safety.inside(chunk.T_base_tcp[index])
         if np.array_equal(target, previous.pose):
             return Command(previous.q, grip, previous.pose, previous.q, previous.q, clamped)
-        wanted = arm.ik_step(previous.q, target, DT)
-        if not np.isfinite(wanted).all() or np.any(np.abs(wanted - previous.q) > PLAN_LEAD_LIMIT_RAD):
+        wanted = arm.ik_step(previous.q, target, DT, STEERED_TURN_COST if steered else 1.0)
+        leads = np.any(np.abs(wanted - previous.q) > PLAN_LEAD_LIMIT_RAD) and not steered
+        if not np.isfinite(wanted).all() or leads:
             raise RuntimeError(f"the {side} IK step is invalid or exceeds {PLAN_LEAD_LIMIT_RAD:g} rad")
         reference, slowed = safety.step(previous.reference, wanted, DT - DISPATCH_MARGIN_S)
         stage1 = previous.stage1 + FILTER_SHARE * (reference - previous.stage1)
@@ -127,6 +132,20 @@ def plan(
         }
         rows.append(previous)
     return Plan(first_tick, tuple(rows))
+
+
+def follow(
+    row: Row,
+    targets: Mapping[str, Target],
+    kinematics: Mapping[str, Kinematics],
+    envelopes: Mapping[str, Envelope],
+) -> Row:
+    following = dict(row)
+    for side, (pose, grip) in targets.items():
+        chunk = PoseChunk(0, pose[None], np.array([grip]))
+        with contextlib.suppress(ValueError, RuntimeError):
+            following[side] = _command(side, row[side], chunk, 0, kinematics[side], envelopes[side], steered=True)
+    return following
 
 
 class CommandQueue:
