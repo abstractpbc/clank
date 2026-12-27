@@ -22,6 +22,32 @@ Ask claude for help
 
 Apache-2.0. See [LICENSE](LICENSE).
 
+## Native Quest control
+
+The station calls [serve](clank/quest.py) with its existing controller, three cameras, local
+[interlocks](clank/teleop.py), a local stop function and one authenticated connection. The transport
+is supplied by the station and must implement `clank.quest.Connection`.
+
+```python
+from clank.quest import serve
+
+serve(controller, cameras, interlocks, stop, connection)
+```
+
+Use only in the foreground loop of an already supervised, powered station. The station must
+exclude all other writers, provide fresh monotonic measurements of power, readiness, the
+independent watchdog, emergency stop and standstill, and change the boot ID on restart.
+Each arm verifies its own motor feedback. Each camera supplies a frame number, monotonic
+capture time and BGR image from `read_timed()` for `overhead`, `wrist_l` and `wrist_r`.
+
+`stop()` must locally inhibit motion and leave both arms supported. Remote control never opens,
+parks, powers down or closes an arm. A stopped arm needs fresh measured confirmation before
+handback. An unconfirmed stop or a motor fault during control blocks further writes on this
+controller. Investigate locally before resuming. A stalled process cannot run its own timeout.
+
+Hardware qualification is pending. Verify the independent stop with outputs inhibited before
+any attended motor test. This interface supplies no default safety signals or unattended mode.
+
 ## Star History
 
 <a href="https://www.star-history.com/?repos=abstractpbc%2Fclank&type=date&legend=top-left">

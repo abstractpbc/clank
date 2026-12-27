@@ -30,6 +30,24 @@ class YamRobot:
             raise ValueError(f"a YAM takes six finite joint angles and a gripper aperture, got {target}")
         self._robot.command_joint_pos(target)
 
+    def check_teleop(self, max_age: float) -> float:
+        self._require_alive()
+        chain = self._robot.motor_chain
+        if getattr(chain, "enable_auto_recovery", None) is not False or not hasattr(chain, "_state_time"):
+            raise RuntimeError("teleoperation needs per-motor receive times and automatic fault recovery disabled")
+        motors = chain.read_states()
+        with self._robot._state_lock:
+            measured = self._robot._joint_state.timestamp
+        captured = time.monotonic()
+        now = time.time()
+        if (
+            [m.id for m in motors] != list(range(1, _ARM_JOINTS + 2))
+            or not 0 <= now - measured < max_age
+            or any(m.error_code != "0x1" or not 0 <= now - m.timestamp < max_age for m in motors)
+        ):
+            raise RuntimeError(f"{self._channel}: missing, stale or faulted YAM feedback")
+        return captured - (now - min(measured, *(m.timestamp for m in motors)))
+
     def close(self) -> None:
         self._robot.close()
 

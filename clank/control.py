@@ -1,6 +1,8 @@
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from threading import Lock
 
 import numpy as np
 
@@ -68,6 +70,8 @@ class Controller:
         self.sent: dict[str, JointState] = {}
         self.trailing: dict[str, float] = {}
         self.sent = self.read()
+        self.operator_lock = Lock()
+        self.recovery_required = False
 
     def read(self) -> dict[str, JointState]:
         readings = {}
@@ -87,7 +91,30 @@ class Controller:
                 raise RuntimeError(f"the {side} arm is {np.degrees(error):.0f} deg behind its command")
         return readings
 
+    @contextmanager
+    def writer(self):
+        if not self.operator_lock.acquire(False):
+            raise RuntimeError("the controller already has a writer")
+        try:
+            if self.recovery_required:
+                raise RuntimeError("controller needs local recovery")
+            yield
+        finally:
+            self.operator_lock.release()
+
     def send(self, start: Row, end: Row, fraction: float, due: float) -> None:
+        with self.writer():
+            self._send(start, end, fraction, due)
+
+    def _send(
+        self,
+        start: Row,
+        end: Row,
+        fraction: float,
+        due: float,
+        *,
+        before_write: Callable[[str], bool] | None = None,
+    ) -> bool:
         targets = {}
         earliest = due
         for side, new in end.items():
@@ -95,7 +122,8 @@ class Controller:
             q = new.q.copy() if fraction == 1 else old.q + fraction * (new.q - old.q)
             grip = new.grip if fraction == 1 else old.grip + fraction * (new.grip - old.grip)
             safety = self.envelopes[side]
-            safety.require_inside(self.kinematics[side].fk(q), f"the {side} commanded tool", WORKSPACE_SLACK_M)
+            slack = WORKSPACE_SLACK_M if before_write is None else 0.0
+            safety.require_inside(self.kinematics[side].fk(q), f"the {side} commanded tool", slack)
             last = self.sent[side]
             earliest = max(earliest, last.t + safety.travel_s(last.q, q))
             targets[side] = (q, grip)
@@ -105,10 +133,17 @@ class Controller:
         if time.monotonic() >= due + DT:
             raise EpisodeReset("missed a control tick")
         for side, (q, grip) in targets.items():
+            if before_write is not None:
+                if not before_write(side):
+                    return False
+                if time.monotonic() >= due + DT:
+                    raise EpisodeReset("missed a control tick before dispatch")
             self.robots[side].command(q, grip)
             self.sent[side] = JointState(time.monotonic(), q, grip)
+        return True
 
     def hold(self) -> None:
-        for side, last in self.sent.items():
-            self.robots[side].command(last.q.copy(), last.grip)
-            self.sent[side] = JointState(time.monotonic(), last.q, last.grip)
+        with self.writer():
+            for side, last in self.sent.items():
+                self.robots[side].command(last.q.copy(), last.grip)
+                self.sent[side] = JointState(time.monotonic(), last.q, last.grip)
