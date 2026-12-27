@@ -82,29 +82,40 @@ def _command(
     safety: Envelope,
 ) -> Command:
     grip = float(chunk.grip[index])
-    clamped = slowed = False
-    if isinstance(chunk, JointChunk):
-        sent = np.array(chunk.q[index], dtype=np.float64)
-        if safety.travel_s(previous.q, sent) > DT + 1e-9:
-            raise ValueError(f"the {side} recording exceeds the speed limit at tick {chunk.first_tick + index}")
-        reference = stage1 = sent
-    else:
-        target, clamped = safety.inside(chunk.T_base_tcp[index])
-        if np.array_equal(target, previous.pose):
-            return Command(previous.q, grip, previous.pose, previous.q, previous.q, clamped)
-        wanted = arm.ik_step(previous.q, target, DT)
-        if not np.isfinite(wanted).all() or np.any(np.abs(wanted - previous.q) > PLAN_LEAD_LIMIT_RAD):
-            raise RuntimeError(f"the {side} IK step is invalid or exceeds {PLAN_LEAD_LIMIT_RAD:g} rad")
-        reference, slowed = safety.step(previous.reference, wanted, DT - DISPATCH_MARGIN_S)
-        stage1 = previous.stage1 + FILTER_SHARE * (reference - previous.stage1)
-        sent, limited = safety.step(
-            previous.q, previous.q + FILTER_SHARE * (stage1 - previous.q), DT - DISPATCH_MARGIN_S
-        )
-        slowed = slowed or limited
+    if isinstance(chunk, PoseChunk):
+        return follow_pose(side, previous, chunk.T_base_tcp[index], grip, arm, safety)
+    sent = np.array(chunk.q[index], dtype=np.float64)
+    if safety.travel_s(previous.q, sent) > DT + 1e-9:
+        raise ValueError(f"the {side} recording exceeds the speed limit at tick {chunk.first_tick + index}")
     arm.require_limits(sent)
     pose = arm.fk(sent)
     safety.require_inside(pose, f"the {side} commanded tool", WORKSPACE_SLACK_M)
-    return Command(sent, grip, pose, reference, stage1, clamped, slowed)
+    return Command(sent, grip, pose, sent, sent)
+
+
+def follow_pose(
+    side: str,
+    previous: Command,
+    pose: npt.NDArray[np.float64],
+    grip: float,
+    arm: Kinematics,
+    safety: Envelope,
+) -> Command:
+    target, clamped = safety.inside(pose)
+    if np.array_equal(target, previous.pose):
+        return Command(previous.q, grip, previous.pose, previous.q, previous.q, clamped)
+    wanted = arm.ik_step(previous.q, target, DT)
+    if not np.isfinite(wanted).all() or np.any(np.abs(wanted - previous.q) > PLAN_LEAD_LIMIT_RAD):
+        raise RuntimeError(f"the {side} IK step is invalid or exceeds {PLAN_LEAD_LIMIT_RAD:g} rad")
+    reference, slowed = safety.step(previous.reference, wanted, DT - DISPATCH_MARGIN_S)
+    stage1 = previous.stage1 + FILTER_SHARE * (reference - previous.stage1)
+    sent, limited = safety.step(
+        previous.q, previous.q + FILTER_SHARE * (stage1 - previous.q), DT - DISPATCH_MARGIN_S
+    )
+    arm.require_limits(sent)
+    reached = arm.fk(sent)
+    safety.require_inside(reached, f"the {side} commanded tool", WORKSPACE_SLACK_M)
+    return Command(sent, grip, reached, reference, stage1, clamped, slowed or limited)
 
 
 def plan(
